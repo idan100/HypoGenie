@@ -65,6 +65,8 @@ target:
     - name: proxy
       role: target
       docker_image: "caddy:2.11.4"
+      config_path: /etc/caddy/Caddyfile
+      ports: "443:443/udp 443:443/tcp"
       server_config: |
         {
             auto_https off
@@ -85,7 +87,7 @@ target:
         - "-c"
         - |
           import time, threading, json
-          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
           _lock = threading.Lock()
           _active = 0
@@ -116,8 +118,7 @@ target:
                           _active -= 1
               def log_message(self, *a): pass
 
-          srv = HTTPServer(("0.0.0.0", 8080), H)
-          srv.daemon_threads = True
+          srv = ThreadingHTTPServer(("0.0.0.0", 8080), H)
           srv.serve_forever()
 
 assumptions:

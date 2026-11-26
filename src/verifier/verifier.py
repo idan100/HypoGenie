@@ -43,6 +43,7 @@ _MEM_DELTA_MB     = 100    # peak - baseline_mean >= 100 MB
 _LAT_RATIO        = 5      # attack_mean >= 5× baseline_mean
 _UNREACHABLE_S    = 3      # alive=False for >= 3 consecutive samples
 _DISK_DELTA_MB    = 500    # disk used: peak - baseline_mean >= 500 MB (disk_exhaustion class)
+_BACKEND_PEAK_MIN = 3      # BACKEND_PEAK_ACTIVE >= 3 → upstream goroutine leak confirmed
 
 # Differential attribution thresholds
 # control_delta / target_delta < CONFIRM → target >> control → real application overhead
@@ -363,6 +364,19 @@ def _check_thresholds(baseline: dict, attack: dict) -> tuple[list[str], dict]:
         "triggered": "disk" in triggered,
     }
 
+    # Backend goroutine leak: exploit reports BACKEND_PEAK_ACTIVE from a sidecar
+    # metrics endpoint.  A peak >= _BACKEND_PEAK_MIN confirms upstream requests
+    # are accumulating after the QUIC stream is cancelled — a resource_exhaustion
+    # signal that is invisible to proxy-side CPU/memory metrics.
+    backend_peak = attack.get("backend_peak_active", 0) or 0
+    if backend_peak >= _BACKEND_PEAK_MIN:
+        triggered.append("backend_goroutine_leak")
+    details["backend_goroutine_leak"] = {
+        "backend_peak_active": backend_peak,
+        "threshold_min":       _BACKEND_PEAK_MIN,
+        "triggered": "backend_goroutine_leak" in triggered,
+    }
+
     return triggered, details
 
 
@@ -374,19 +388,29 @@ _ATTRIBUTION_CPU_PP    = 20  # CPU delta above baseline to count as elevated (co
 def _check_attribution(baseline: dict, attack: dict, attack_start_idx: int) -> bool:
     """
     Check that attack-period metrics show sustained (not transient) degradation above
-    baseline.  Three independent paths — any one suffices:
+    baseline.  Four independent paths — any one suffices:
 
     1. Latency: mean latency in first 10s > 2× baseline mean (fast onset).
     2. CPU fast onset: mean CPU in first 10s ≥ baseline_cpu + _ATTRIBUTION_CPU_PP.
     3. CPU sustained: ≥ _ATTRIBUTION_SUSTAIN_S consecutive samples anywhere in the
        attack window that each exceed baseline_cpu + _ATTRIBUTION_CPU_PP.
        This catches gradual attacks without accepting single-sample noise.
+    4. Backend goroutine leak: exploit measured BACKEND_PEAK_ACTIVE >= _BACKEND_PEAK_MIN
+       directly at the upstream service.  This is a self-attributing signal — the
+       exploit itself observed the resource accumulation, so no proxy-side CPU
+       correlation is needed.
 
     Returns False (not attributed) rather than passing by default when none of the
     above conditions hold — single isolated CPU spikes do not satisfy path 3.
     """
     if not all(baseline["alive"]):
         return False  # baseline already unhealthy
+
+    # Path 4: backend goroutine leak measured directly by the exploit.
+    # This is self-attributing: the exploit observed the upstream resource accumulation.
+    backend_peak = attack.get("backend_peak_active", 0) or 0
+    if backend_peak >= _BACKEND_PEAK_MIN:
+        return True
 
     post_attack_alive = attack["alive"][attack_start_idx: attack_start_idx + 10]
     if not post_attack_alive:
@@ -708,10 +732,13 @@ def _container_exited(container_id: str) -> bool:
 
 def _restart_container(image: str, container_name: str, ports: str,
                        certs_dir: str, conf_file: str, config_path: str,
-                       env_vars: dict | None = None) -> str:
+                       env_vars: dict | None = None,
+                       network_name: str = "") -> str:
     """Cold restart: stop old, start fresh. Returns new container_id."""
     subprocess.run(["docker", "stop", container_name], capture_output=True, timeout=30)
     subprocess.run(["docker", "rm",   container_name], capture_output=True, timeout=30)
+    # Give the kernel a moment to release port bindings after container removal.
+    time.sleep(2)
 
     port_args = []
     for mapping in ports.split():
@@ -729,11 +756,15 @@ def _restart_container(image: str, container_name: str, ports: str,
     for k, v in (env_vars or {}).items():
         env_args += ["-e", f"{k}={v}"]
 
+    net_args = ["--network", network_name, "--hostname", container_name.rsplit("-", 1)[-1]] \
+        if network_name else []
+
     cmd = [
         "docker", "run", "-d",
         "--name", container_name,
         "--cpus", "1",
-    ] + vol_args + env_args + port_args + [image]
+        "--add-host=host.docker.internal:host-gateway",
+    ] + net_args + vol_args + env_args + port_args + [image]
 
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if result.returncode != 0:
@@ -763,6 +794,7 @@ def run(
     persist_exploit_fn: Callable | None = None,
     has_code_findings: bool = False,
     protocol: str = "",
+    network_name: str = "",
     lifecycle_validation_plan=None,  # LifecycleValidationPlan | None — reserved for future use
 ) -> dict:
     """
@@ -1122,7 +1154,7 @@ def run(
     }
     new_cid = None
     try:
-        new_cid = _restart_container(image, container_name, ports, certs_dir, conf_file, config_path, env_vars)
+        new_cid = _restart_container(image, container_name, ports, certs_dir, conf_file, config_path, env_vars, network_name)
         print(f"[verifier:{_run_id}] Restarted: {new_cid[:12]} — waiting for ready ...")
         ready = _wait_for_ready(host, port, tls, timeout_s=60, container_id=new_cid)
         if not ready:

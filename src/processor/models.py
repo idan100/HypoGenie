@@ -22,6 +22,7 @@ class ServiceSpec:
     docker_image: str
     role: str              # "target" = DoS target (CPU measured, ports exposed); any other = supporting
     server_config: str = ""             # config hint passed to Setup Developer LLM (target only)
+    config_path: str = ""               # container path where config is mounted (e.g. /etc/caddy/Caddyfile); when non-empty together with server_config, bypasses LLM config generation
     command: list[str] = field(default_factory=list)        # overrides Docker CMD if non-empty
     env_vars: dict[str, str] = field(default_factory=dict)  # additional env vars
     ports: str = ""        # space-separated "host:container/proto" mappings, e.g. "18080:8080/tcp"

@@ -172,6 +172,7 @@ def parse(yaml_path: str) -> HypothesisContext:
                 docker_image=svc_image,
                 role=svc_role,
                 server_config=str(svc.get("server_config", "") or ""),
+                config_path=str(svc.get("config_path", "") or ""),
                 command=list(raw_cmd),
                 env_vars=dict(svc.get("env", {}) or {}),
                 ports=str(svc.get("ports", "") or ""),

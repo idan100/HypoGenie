@@ -405,12 +405,13 @@ def build(product: str, version: str, entry_point: str = "TCP port 443, HTTPS",
     print(f"  [builder:{_run_id}] Container started: {container_id[:12]}")
 
     return {
-        "container_id": container_id,
-        "image": image,
-        "config_path": config_path,
-        "ports": setup["ports"],
-        "run_dir": str(run_dir),
-        "env_vars": env_vars,
+        "container_id":    container_id,
+        "container_name":  f"hypogenie-{_run_id}",
+        "image":           image,
+        "config_path":     config_path,
+        "ports":           setup["ports"],
+        "run_dir":         str(run_dir),
+        "env_vars":        env_vars,
     }
 
 
@@ -548,13 +549,35 @@ def _build_multi(services: list, protocol: str, entry_point: str,
             effective_product, effective_version, entry_point, protocol, repo_url, run_dir
         )
 
-    # Generate server config for the target via LLM
-    setup = _setup_developer(
-        effective_product, effective_version, entry_point,
-        server_config_hint=target_svc.server_config,
-    )
+    # Generate server config for the target via LLM — bypass when YAML fully specifies it
+    if target_svc.server_config and target_svc.config_path:
+        # YAML provides both config body and container mount path: use them verbatim.
+        if target_svc.ports:
+            # All three are specified — skip LLM entirely.
+            setup = {
+                "config":      target_svc.server_config,
+                "config_path": target_svc.config_path,
+                "ports":       target_svc.ports,
+                "env_vars":    {},
+            }
+        else:
+            # Ports unknown — ask LLM only for ports (no config in prompt).
+            meta = _setup_developer(effective_product, effective_version, entry_point)
+            setup = {
+                "config":      target_svc.server_config,
+                "config_path": target_svc.config_path,
+                "ports":       meta["ports"],
+                "env_vars":    meta.get("env_vars", {}),
+            }
+        print(f"  [builder:{_run_id}] Using YAML-specified server config (LLM config generation bypassed)")
+    else:
+        setup = _setup_developer(
+            effective_product, effective_version, entry_point,
+            server_config_hint=target_svc.server_config,
+        )
     critic_ok = _setup_critic(effective_product, entry_point, setup)
-    if not critic_ok:
+    yaml_bypass = bool(target_svc.server_config and target_svc.config_path)
+    if not critic_ok and not yaml_bypass:
         user_retry = (
             SETUP_DEVELOPER_USER_TEMPLATE.format(
                 product=effective_product, version=effective_version,
@@ -570,6 +593,8 @@ def _build_multi(services: list, protocol: str, entry_point: str,
         setup = json.loads(_extract_json(raw))
         if not _setup_critic(effective_product, entry_point, setup):
             raise RuntimeError("Setup Developer could not produce valid cert paths after retry")
+    elif not critic_ok and yaml_bypass:
+        raise RuntimeError("Critic rejected YAML-specified server config — check cert paths in server_config")
 
     conf_file = run_dir / "server.conf"
     conf_file.write_text(setup["config"])
@@ -617,6 +642,7 @@ def _build_multi(services: list, protocol: str, entry_point: str,
 
     return {
         "container_id":      container_id,
+        "container_name":    f"hypogenie-{_run_id}-{target_svc.name}",
         "image":             image,
         "config_path":       config_path,
         "ports":             setup["ports"],
