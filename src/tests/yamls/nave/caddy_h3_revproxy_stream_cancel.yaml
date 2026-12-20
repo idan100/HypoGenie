@@ -154,42 +154,62 @@ suspected_mechanism:
   - step: 1
     action: >
       Start attack: open multiple QUIC connections to localhost:443 using aioquic
-      with ALPN h3. For each connection, obtain stream IDs and send HTTP/3 HEADERS
-      frames (method GET, path /, scheme https) WITHOUT end_stream=True — the
-      stream must remain open so STOP_SENDING can be sent.
+      with ALPN h3. Configure THREADS=2 connections, each processing STREAMS=500
+      stream cycles. BATCH=4 streams are opened speculatively per dispatch window
+      (see step 3).
 
   - step: 2
     action: >
-      Immediately after sending HEADERS (do NOT wait for a response), send
-      STOP_SENDING on the same stream ID with error code 0. This tells the server
-      the client no longer wants the response and triggers Caddy to send
-      RESET_STREAM. The QUIC stream closes at the transport level.
-      In aioquic: call proto._quic.stop_stream(stream_id, error_code=0)
-      then proto.transmit() immediately after sending headers.
+      For each batch of BATCH=4 streams: allocate stream IDs with
+      proto._quic.get_next_available_stream_id() for each, then send HTTP/3
+      HEADERS frames (method GET, path /, scheme https, end_stream=True) for
+      all BATCH streams. Using end_stream=True sends a complete GET request —
+      Caddy dispatches the backend goroutine immediately upon receiving HEADERS
+      with FIN, before the response arrives. Without end_stream=True, Caddy
+      waits for a request body and does not proxy until FIN, so STOP_SENDING
+      would arrive before backend dispatch.
 
   - step: 3
     action: >
-      After each STOP_SENDING, immediately open a new stream and repeat. Use
-      asyncio with concurrent tasks (not threads) so many streams can be in
-      flight simultaneously within a single event loop. Target rate: 100-500
-      STOP_SENDING cancellations per second total across all connections.
-      Do NOT use end_stream=True (FIN) — that sends a complete request; we need
-      STOP_SENDING (cancellation) to test whether the backend proxy goroutine
-      is left alive after the QUIC stream is cancelled.
+      Flush all BATCH HEADERS with proto.transmit() (one UDP write for all BATCH
+      frames), then await asyncio.sleep(0.020) — a 20ms window for the --cpus 1
+      Caddy container to get a CPU quantum and dispatch all BATCH goroutines.
+      Speculative MAX_STREAMS (A7): quic-go always increments stream credit by
+      exactly 1 per fully-closed stream and advertises a generous initial
+      MAX_STREAMS limit (100+). This means we can open BATCH streams BEFORE
+      receiving any RESET_STREAM+MAX_STREAMS response, using credit we predict
+      will be granted. The 20ms window is shared across all BATCH streams, so
+      throughput scales as BATCH × (1/0.020s) ≈ 200 STOP_SENDING frames/s per
+      thread instead of 50/s in the serial baseline.
 
   - step: 4
     action: >
-      While attacking, poll GET http://localhost:18080/metrics every 0.5 seconds
-      using the requests library (or urllib). Log the "active" field — this is
-      the number of backend requests currently in flight. If A3 holds, "active"
-      will grow above 0 and stay elevated (around churn_rate * 0.05s) even though
-      all QUIC streams were cancelled with STOP_SENDING. Report peak "active" count
-      and average "active" count during the attack in the footer output.
-      Print the footer lines in this exact format:
+      After the 20ms window, send STOP_SENDING (error_code=0) for all BATCH
+      stream IDs: proto._quic.stop_stream(psid, error_code=0). This tells Caddy
+      not to send responses for any of the BATCH streams. The backend goroutines
+      are already in their 50ms sleep — Caddy cannot propagate the cancellation
+      to HTTP/1.1 without closing the TCP connection (pool invariant), so all
+      BATCH goroutines remain blocked. Call proto.transmit() then
+      asyncio.sleep(0) to yield and let the event loop process all incoming
+      RESET_STREAM and MAX_STREAMS frames for the BATCH. Stream credit is fully
+      restored before the next iteration.
+
+  - step: 5
+    action: >
+      While attacking, poll GET http://localhost:18080/metrics every 100ms.
+      The backend tracks active_requests in a thread-safe counter; under batch
+      attack the expected peak is approximately THREADS * BATCH * rate_per_stream
+      * service_time = 2 * 4 * 50/s * 0.05s ≈ 20 concurrent goroutines, vs ≈5
+      in the serial baseline (Little's Law). The backend also persists a peak
+      counter across the run so short bursts are not missed.
+      Print footer lines in this exact format:
         [HYPOGENIE:PROTOCOL_NEGOTIATED=h3]
         [HYPOGENIE:CONNECTIONS_ATTEMPTED=N]
         [HYPOGENIE:CONNECTIONS_TERMINATED_BY_SERVER=N]
         [HYPOGENIE:AVG_LIFETIME_S=N]
+        [HYPOGENIE:WORK_UNITS_COMPLETED=N]
+        [HYPOGENIE:WORK_RATE=N]
+        [HYPOGENIE:WORK_UNIT_TYPE=stop_sending]
         [HYPOGENIE:BACKEND_PEAK_ACTIVE=N]
         [HYPOGENIE:BACKEND_AVG_ACTIVE=N]
         [HYPOGENIE:STREAMS_CANCELLED=N]

@@ -1,0 +1,32 @@
+{
+  "date": "2026-12-17",
+  "test": "decisive_H1_vs_H5",
+  "config": {
+    "caddy_version": "2.11.4",
+    "quic_go_version": "v0.59.1",
+    "backend": "Go context-aware, 2s select on context.Done()",
+    "threads": 2,
+    "batch": 4,
+    "duration_s": 20
+  },
+  "results": {
+    "stop_sending_sent": 7384,
+    "rate_per_s": 367.3,
+    "backend_peak_active": 8,
+    "backend_avg_active": 7.0,
+    "backend_cancelled": 7384,
+    "backend_completed": 0
+  },
+  "predictions": {
+    "H5_little_law_concurrent": 7.3,
+    "H1_little_law_concurrent": 734.5
+  },
+  "verdict": "H5_CONFIRMED",
+  "conclusion": "Caddy correctly propagates STOP_SENDING to backend context cancellation. All 7384 backend goroutines were cancelled (0 completed). Measured peak of 8 matches H5 prediction of 7.3; H1 would predict 735. The original experiment's elevated goroutine count (17.9 avg) was entirely due to Python time.sleep(0.05) being uninterruptible by TCP closure, not a Caddy goroutine leak.",
+  "code_evidence": {
+    "quic_go_send_stream_go_line_580": "s.ctxCancel(s.resetErr) called in handleStopSendingFrame",
+    "quic_go_server_conn_go_line_194": "context.AfterFunc(str.Context(), cancel) wires stream context to HTTP/3 request context",
+    "caddy_reverseproxy_go_line_1038": "h.Transport.RoundTrip(req) uses preserved context",
+    "go_http_transport": "cancels in-flight HTTP/1.1 request by closing backend TCP connection"
+  }
+}
